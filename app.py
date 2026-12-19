@@ -12,6 +12,12 @@ database_url = os.environ.get("DATABASE_URL")
 
 if database_url:
     database_url = database_url.replace("postgres://", "postgresql://", 1)
+    database_url = database_url.replace(
+        "postgresql://", "postgresql+psycopg2://", 1
+    )
+    database_url = database_url.replace(
+        "postgresql+psycopg://", "postgresql+psycopg2://", 1
+    )
 
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url or 'sqlite:///taxhub.db '
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
