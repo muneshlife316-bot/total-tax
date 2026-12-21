@@ -4,11 +4,12 @@ import type {
   AdminPermissions,
   EmployeeOption,
   PublicCompanySettings,
+  TaskCustomFieldValue,
   TaskItem,
   TaskRemark,
   TaskStatus,
-} from '../types.ts';
-import { TASK_STATUS_OPTIONS } from '../types.ts';
+} from '../../types.ts';
+import { TASK_STATUS_OPTIONS } from '../../types.ts';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import {
   buildCustomerChatUrl,
@@ -38,6 +39,7 @@ export function TaskDetailDrawer({
 }: TaskDetailDrawerProps) {
   const [task, setTask] = useState<TaskItem | null>(null);
   const [remarks, setRemarks] = useState<TaskRemark[]>([]);
+  const [customFieldValues, setCustomFieldValues] = useState<TaskCustomFieldValue[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -56,11 +58,18 @@ export function TaskDetailDrawer({
     setConfirmDelete(false);
     setNewRemark('');
 
-    apiRequest<{ task: TaskItem; remarks: TaskRemark[] }>(`/api/tasks/${taskId}`)
+    apiRequest<{
+      task: TaskItem;
+      remarks: TaskRemark[];
+      custom_field_values?: TaskCustomFieldValue[];
+    }>(`/api/tasks/${taskId}`)
       .then((res) => {
         if (!active) return;
         setTask(res.task);
         setRemarks(res.remarks);
+        setCustomFieldValues(
+          Array.isArray(res.custom_field_values) ? res.custom_field_values : []
+        );
         setPaymentAmountInput(res.task.amount_paid > 0 ? String(res.task.amount_paid) : '');
       })
       .catch((err) => {
@@ -266,6 +275,12 @@ export function TaskDetailDrawer({
                   </dd>
                 </div>
                 <div>
+                  <dt className="text-xs text-slate-500">PAN Card Last 4 Digits</dt>
+                  <dd className="mt-0.5 font-mono font-semibold text-slate-900 tabular-nums tracking-wider">
+                    {task.pan_last4 ? `•••• ${task.pan_last4}` : '—'}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-xs text-slate-500">Service</dt>
                   <dd className="mt-0.5 font-medium text-slate-900">{task.service_type}</dd>
                 </div>
@@ -292,6 +307,26 @@ export function TaskDetailDrawer({
                   </dd>
                 </div>
               </dl>
+
+              {/* Submitted Custom User Fields */}
+              {customFieldValues.length > 0 && (
+                <div className="pb-6 border-b border-slate-200 space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-900">Additional Information</h3>
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                    {customFieldValues.map((cv) => (
+                      <div key={cv.id}>
+                        <dt className="text-xs text-slate-500">
+                          {cv.field_label_snapshot}
+                          {cv.field_id === null ? ' (archived field)' : ''}
+                        </dt>
+                        <dd className="mt-0.5 text-slate-900 break-words">
+                          {cv.value_text || '—'}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
 
               {/* Status & Assignment */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-6 border-b border-slate-200">
