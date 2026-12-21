@@ -9,7 +9,7 @@ import type {
   AuthUser,
   EnquiryReceipt,
   PublicCompanySettings,
-} from './types.ts';
+} from '../types.ts';
 import { apiRequest, setAuthToken } from './lib/api.ts';
 import { UserPanel } from './components/UserPanel.tsx';
 import { DocumentSubmissionPage } from './components/DocumentSubmissionPage.tsx';
