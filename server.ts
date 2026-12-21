@@ -17,6 +17,7 @@ import {
 import type { UserRole, UserRow } from './server/db.ts';
 import { runMigrationsAndSeed } from './server/migrations.ts';
 import {
+  ALLOWED_CUSTOM_FIELD_TYPES,
   ALLOWED_PAYMENT_STATUSES,
   ALLOWED_SERVICES,
   ALLOWED_TASK_STATUSES,
@@ -25,13 +26,19 @@ import {
   generateSessionToken,
   hashPassword,
   hashToken,
+  makeSafeFieldKey,
+  normalizeDropdownOptions,
   normalizeEmail,
   normalizeText,
   normalizeWhatsAppDigits,
   parseNonNegativeAmount,
+  validateCustomFieldSubmission,
+  validatePanLast4,
   validatePhoneInput,
+  verifyConstantTimeSecret,
   verifyPassword,
 } from './server/security.ts';
+import type { AllowedCustomFieldType } from './server/security.ts';
 
 interface AuthUser {
   id: number;
@@ -271,10 +278,44 @@ app.get(
   })
 );
 
+app.get(
+  '/api/public/custom-fields',
+  asyncHandler(async (_req, res) => {
+    if (!databaseReady && !isProduction) {
+      res.json({ fields: [] });
+      return;
+    }
+    const result = await query<{
+      id: number;
+      label: string;
+      placeholder: string;
+      field_type: AllowedCustomFieldType;
+      is_required: boolean;
+      dropdown_options: string[];
+      display_order: number;
+    }>(`
+      SELECT id, label, placeholder, field_type, is_required, dropdown_options, display_order
+      FROM custom_field_definitions
+      WHERE is_active = TRUE
+      ORDER BY display_order ASC, id ASC
+    `);
+    res.json({
+      fields: result.rows.map((f) => ({
+        ...f,
+        dropdown_options: Array.isArray(f.dropdown_options) ? f.dropdown_options : [],
+      })),
+    });
+  })
+);
+
 // Prevent silent fallback or confusing 500s when DATABASE_URL is unset in local dev preview.
 app.use('/api', (req, res, next) => {
   if (!databaseReady && !isProduction) {
-    if (req.path === '/health' || req.path === '/public/settings') {
+    if (
+      req.path === '/health' ||
+      req.path === '/public/settings' ||
+      req.path === '/public/custom-fields'
+    ) {
       next();
       return;
     }
@@ -286,6 +327,72 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
+
+interface ActiveCustomFieldRow {
+  id: number;
+  label: string;
+  field_type: AllowedCustomFieldType;
+  is_required: boolean;
+  dropdown_options: string[];
+}
+
+async function validateSubmittedCustomFields(rawInput: unknown): Promise<
+  | {
+      ok: true;
+      values: Array<{
+        field_id: number;
+        label: string;
+        field_type: AllowedCustomFieldType;
+        value_text: string;
+      }>;
+    }
+  | { ok: false; error: string }
+> {
+  const activeRes = await query<ActiveCustomFieldRow>(`
+    SELECT id, label, field_type, is_required, dropdown_options
+    FROM custom_field_definitions
+    WHERE is_active = TRUE
+    ORDER BY display_order ASC, id ASC
+  `);
+
+  const submittedMap =
+    rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : {};
+
+  const validated: Array<{
+    field_id: number;
+    label: string;
+    field_type: AllowedCustomFieldType;
+    value_text: string;
+  }> = [];
+
+  for (const field of activeRes.rows) {
+    const options = Array.isArray(field.dropdown_options) ? field.dropdown_options : [];
+    const check = validateCustomFieldSubmission(
+      {
+        label: field.label,
+        field_type: field.field_type,
+        is_required: Boolean(field.is_required),
+        dropdown_options: options,
+      },
+      submittedMap[String(field.id)]
+    );
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    if (check.value !== '') {
+      validated.push({
+        field_id: field.id,
+        label: field.label,
+        field_type: field.field_type,
+        value_text: check.value,
+      });
+    }
+  }
+
+  return { ok: true, values: validated };
+}
 
 app.post(
   '/api/enquiries',
@@ -300,6 +407,7 @@ app.post(
     const customerPhone = validatePhoneInput(req.body?.customer_phone);
     const whatsappRaw = validatePhoneInput(req.body?.whatsapp_number);
     const whatsappDigits = normalizeWhatsAppDigits(req.body?.whatsapp_number);
+    const panLast4 = validatePanLast4(req.body?.pan_last4);
     const businessName = normalizeText(req.body?.business_name, 160);
     const serviceType = normalizeText(req.body?.service_type, 100);
     const message = normalizeText(req.body?.message, 2000);
@@ -322,6 +430,12 @@ app.post(
       });
       return;
     }
+    if (!panLast4) {
+      res.status(400).json({
+        error: 'PAN Card Last 4 Digits must be exactly 4 numeric digits (0-9).',
+      });
+      return;
+    }
     if (
       !serviceType ||
       !ALLOWED_SERVICES.includes(serviceType as (typeof ALLOWED_SERVICES)[number])
@@ -334,37 +448,70 @@ app.post(
       return;
     }
 
-    const refCode = generateRefCode();
-    const inserted = await query<{
-      ref_code: string;
-      customer_name: string;
-      service_type: string;
-      whatsapp_number: string;
-      business_name: string;
-      created_at: string;
-    }>(
-      `
-        INSERT INTO tasks (
-          ref_code, customer_name, customer_email, customer_phone, whatsapp_number,
-          business_name, service_type, message, status, payment_status, amount_paid,
-          created_at, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'New', 'unpaid', 0, NOW(), NOW())
-        RETURNING ref_code, customer_name, service_type, whatsapp_number, business_name, created_at
-      `,
-      [
-        refCode,
-        customerName,
-        customerEmail,
-        customerPhone,
-        whatsappRaw,
-        businessName,
-        serviceType,
-        message,
-      ]
-    );
+    const customCheck = await validateSubmittedCustomFields(req.body?.custom_fields);
+    if (!customCheck.ok) {
+      res.status(400).json({ error: customCheck.error });
+      return;
+    }
 
-    res.status(201).json(inserted.rows[0]);
+    const refCode = generateRefCode();
+    const receipt = await withTransaction(async (client) => {
+      const inserted = await client.query<{
+        id: number;
+        ref_code: string;
+        customer_name: string;
+        service_type: string;
+        whatsapp_number: string;
+        business_name: string;
+        created_at: string;
+      }>(
+        `
+          INSERT INTO tasks (
+            ref_code, customer_name, customer_email, customer_phone, whatsapp_number,
+            pan_last4, business_name, service_type, message, status, payment_status, amount_paid,
+            created_at, updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'New', 'unpaid', 0, NOW(), NOW())
+          RETURNING id, ref_code, customer_name, service_type, whatsapp_number, business_name, created_at
+        `,
+        [
+          refCode,
+          customerName,
+          customerEmail,
+          customerPhone,
+          whatsappRaw,
+          panLast4,
+          businessName,
+          serviceType,
+          message,
+        ]
+      );
+
+      const taskId = inserted.rows[0].id;
+      for (const fieldVal of customCheck.values) {
+        await client.query(
+          `
+            INSERT INTO task_custom_field_values (
+              task_id, field_id, field_label_snapshot, field_type_snapshot, value_text, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+          `,
+          [taskId, fieldVal.field_id, fieldVal.label, fieldVal.field_type, fieldVal.value_text]
+        );
+      }
+
+      return {
+        ref_code: inserted.rows[0].ref_code,
+        customer_name: inserted.rows[0].customer_name,
+        service_type: inserted.rows[0].service_type,
+        whatsapp_number: inserted.rows[0].whatsapp_number,
+        business_name: inserted.rows[0].business_name,
+        created_at: inserted.rows[0].created_at,
+      };
+    });
+
+    // Public response intentionally excludes sensitive pan_last4 and custom field values.
+    res.status(201).json(receipt);
   })
 );
 
@@ -651,7 +798,10 @@ app.get(
     const result = await query(
       `
         SELECT
-          t.*,
+          t.id, t.ref_code, t.customer_name, t.customer_email, t.customer_phone,
+          t.whatsapp_number, t.business_name, t.service_type, t.message, t.status,
+          t.assigned_to, t.payment_status, t.amount_paid, t.completed_at,
+          t.payment_updated_at, t.created_at, t.updated_at,
           u.name AS assigned_name,
           u.email AS assigned_email,
           (SELECT COUNT(*)::int FROM task_remarks r WHERE r.task_id = t.id) AS remark_count
@@ -688,6 +838,7 @@ app.post(
     const customerPhone = validatePhoneInput(req.body?.customer_phone);
     const whatsappRaw = validatePhoneInput(req.body?.whatsapp_number);
     const whatsappDigits = normalizeWhatsAppDigits(req.body?.whatsapp_number);
+    const panLast4 = validatePanLast4(req.body?.pan_last4);
     const businessName = normalizeText(req.body?.business_name, 160);
     const serviceType = normalizeText(req.body?.service_type, 100);
     const message = normalizeText(req.body?.message, 2000);
@@ -707,6 +858,12 @@ app.post(
     }
     if (!whatsappRaw || !whatsappDigits) {
       res.status(400).json({ error: 'Valid WhatsApp number is required.' });
+      return;
+    }
+    if (!panLast4) {
+      res.status(400).json({
+        error: 'PAN Card Last 4 Digits must be exactly 4 numeric digits (0-9).',
+      });
       return;
     }
     if (
@@ -732,38 +889,64 @@ app.post(
       assignedTo = id;
     }
 
+    const customCheck = await validateSubmittedCustomFields(req.body?.custom_fields);
+    if (!customCheck.ok) {
+      res.status(400).json({ error: customCheck.error });
+      return;
+    }
+
     const refCode = generateRefCode();
-    const inserted = await query<{ id: number }>(
-      `
-        INSERT INTO tasks (
-          ref_code, customer_name, customer_email, customer_phone, whatsapp_number,
-          business_name, service_type, message, status, assigned_to, payment_status,
-          amount_paid, created_at, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'New', $9, 'unpaid', 0, NOW(), NOW())
-        RETURNING id
-      `,
-      [
-        refCode,
-        customerName,
-        customerEmail,
-        customerPhone,
-        whatsappRaw,
-        businessName,
-        serviceType,
-        message,
-        assignedTo,
-      ]
-    );
+    const createdId = await withTransaction(async (client) => {
+      const inserted = await client.query<{ id: number }>(
+        `
+          INSERT INTO tasks (
+            ref_code, customer_name, customer_email, customer_phone, whatsapp_number,
+            pan_last4, business_name, service_type, message, status, assigned_to, payment_status,
+            amount_paid, created_at, updated_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'New', $10, 'unpaid', 0, NOW(), NOW())
+          RETURNING id
+        `,
+        [
+          refCode,
+          customerName,
+          customerEmail,
+          customerPhone,
+          whatsappRaw,
+          panLast4,
+          businessName,
+          serviceType,
+          message,
+          assignedTo,
+        ]
+      );
+      const taskId = inserted.rows[0].id;
+      for (const fieldVal of customCheck.values) {
+        await client.query(
+          `
+            INSERT INTO task_custom_field_values (
+              task_id, field_id, field_label_snapshot, field_type_snapshot, value_text, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+          `,
+          [taskId, fieldVal.field_id, fieldVal.label, fieldVal.field_type, fieldVal.value_text]
+        );
+      }
+      return taskId;
+    });
 
     const createdRes = await query(
       `
-        SELECT t.*, u.name AS assigned_name, u.email AS assigned_email, 0 AS remark_count
+        SELECT t.id, t.ref_code, t.customer_name, t.customer_email, t.customer_phone,
+          t.whatsapp_number, t.business_name, t.service_type, t.message, t.status,
+          t.assigned_to, t.payment_status, t.amount_paid, t.completed_at,
+          t.payment_updated_at, t.created_at, t.updated_at,
+          u.name AS assigned_name, u.email AS assigned_email, 0 AS remark_count
         FROM tasks t
         LEFT JOIN users u ON u.id = t.assigned_to
         WHERE t.id = $1
       `,
-      [inserted.rows[0].id]
+      [createdId]
     );
 
     res.status(201).json({
@@ -808,9 +991,20 @@ app.get(
       [id]
     );
 
+    const customValuesRes = await query(
+      `
+        SELECT id, task_id, field_id, field_label_snapshot, field_type_snapshot, value_text, created_at, updated_at
+        FROM task_custom_field_values
+        WHERE task_id = $1
+        ORDER BY id ASC
+      `,
+      [id]
+    );
+
     res.json({
       task: normalizeTaskRow(taskRes.rows[0]),
       remarks: remarksRes.rows,
+      custom_field_values: customValuesRes.rows,
     });
   })
 );
@@ -885,6 +1079,17 @@ app.patch(
         return;
       }
       updates.push(`whatsapp_number = ${pushParam(waPhone)}`);
+    }
+
+    if (req.body?.pan_last4 !== undefined) {
+      const panLast4 = validatePanLast4(req.body.pan_last4);
+      if (!panLast4) {
+        res.status(400).json({
+          error: 'PAN Card Last 4 Digits must be exactly 4 numeric digits (0-9).',
+        });
+        return;
+      }
+      updates.push(`pan_last4 = ${pushParam(panLast4)}`);
     }
 
     if (updates.length === 0) {
@@ -1058,6 +1263,452 @@ app.delete(
       return;
     }
     res.json({ ok: true, counts: await querySectionCounts() });
+  })
+);
+
+// ---------- Super Admin-Only Custom User Fields Endpoints ----------
+
+app.get(
+  '/api/settings/custom-fields',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (_req, res) => {
+    const result = await query(`
+      SELECT id, field_key, label, placeholder, field_type, is_required,
+             dropdown_options, display_order, is_active, created_at, updated_at
+      FROM custom_field_definitions
+      ORDER BY display_order ASC, id ASC
+    `);
+    res.json({
+      fields: result.rows.map((f) => ({
+        ...f,
+        dropdown_options: Array.isArray(f.dropdown_options) ? f.dropdown_options : [],
+      })),
+    });
+  })
+);
+
+app.post(
+  '/api/settings/custom-fields',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const label = normalizeText(req.body?.label, 100);
+    const placeholder = normalizeText(req.body?.placeholder, 160);
+    const fieldType = normalizeText(req.body?.field_type, 20) as AllowedCustomFieldType;
+    const isRequired = Boolean(req.body?.is_required);
+    const isActive = req.body?.is_active === undefined ? true : Boolean(req.body.is_active);
+    const options =
+      fieldType === 'dropdown' ? normalizeDropdownOptions(req.body?.dropdown_options) : [];
+
+    if (!label || label.length < 2) {
+      res.status(400).json({ error: 'Field name must be at least 2 characters.' });
+      return;
+    }
+    if (!ALLOWED_CUSTOM_FIELD_TYPES.includes(fieldType)) {
+      res.status(400).json({ error: 'Unsupported custom field type.' });
+      return;
+    }
+    if (fieldType === 'dropdown' && options.length === 0) {
+      res.status(400).json({ error: 'Add at least one option for a dropdown field.' });
+      return;
+    }
+
+    const dup = await query(
+      'SELECT id FROM custom_field_definitions WHERE LOWER(label) = LOWER($1)',
+      [label]
+    );
+    if (dup.rows[0]) {
+      res.status(400).json({ error: `A custom field named "${label}" already exists.` });
+      return;
+    }
+
+    const maxOrderRes = await query<{ max_order: number | null }>(
+      'SELECT COALESCE(MAX(display_order), -1)::int AS max_order FROM custom_field_definitions'
+    );
+    const nextOrder = Number(maxOrderRes.rows[0]?.max_order ?? -1) + 1;
+    const fieldKey = makeSafeFieldKey(label);
+
+    const inserted = await query(
+      `
+        INSERT INTO custom_field_definitions (
+          field_key, label, placeholder, field_type, is_required,
+          dropdown_options, display_order, is_active, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, NOW(), NOW())
+        RETURNING id, field_key, label, placeholder, field_type, is_required,
+                  dropdown_options, display_order, is_active, created_at, updated_at
+      `,
+      [fieldKey, label, placeholder, fieldType, isRequired, JSON.stringify(options), nextOrder, isActive]
+    );
+
+    res.status(201).json({
+      field: {
+        ...inserted.rows[0],
+        dropdown_options: options,
+      },
+    });
+  })
+);
+
+app.put(
+  '/api/settings/custom-fields/reorder',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const rawIds = req.body?.field_ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      res.status(400).json({ error: 'Provide an ordered list of field IDs.' });
+      return;
+    }
+
+    const fieldIds: number[] = [];
+    const seen = new Set<number>();
+    for (const item of rawIds) {
+      const id = Number(item);
+      if (!Number.isInteger(id) || id <= 0 || seen.has(id)) {
+        res.status(400).json({ error: 'Invalid field ID list for reordering.' });
+        return;
+      }
+      seen.add(id);
+      fieldIds.push(id);
+    }
+
+    await withTransaction(async (client) => {
+      for (let idx = 0; idx < fieldIds.length; idx += 1) {
+        await client.query(
+          'UPDATE custom_field_definitions SET display_order = $1, updated_at = NOW() WHERE id = $2',
+          [idx, fieldIds[idx]]
+        );
+      }
+    });
+
+    const result = await query(`
+      SELECT id, field_key, label, placeholder, field_type, is_required,
+             dropdown_options, display_order, is_active, created_at, updated_at
+      FROM custom_field_definitions
+      ORDER BY display_order ASC, id ASC
+    `);
+
+    res.json({
+      fields: result.rows.map((f) => ({
+        ...f,
+        dropdown_options: Array.isArray(f.dropdown_options) ? f.dropdown_options : [],
+      })),
+    });
+  })
+);
+
+app.put(
+  '/api/settings/custom-fields/:id',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid custom field ID.' });
+      return;
+    }
+
+    const existingRes = await query<{
+      id: number;
+      label: string;
+      placeholder: string;
+      field_type: AllowedCustomFieldType;
+      is_required: boolean;
+      dropdown_options: string[];
+      is_active: boolean;
+    }>('SELECT * FROM custom_field_definitions WHERE id = $1', [id]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Custom field not found.' });
+      return;
+    }
+
+    const label = req.body?.label !== undefined ? normalizeText(req.body.label, 100) : existing.label;
+    const placeholder =
+      req.body?.placeholder !== undefined
+        ? normalizeText(req.body.placeholder, 160)
+        : existing.placeholder;
+    const fieldType = (
+      req.body?.field_type !== undefined
+        ? normalizeText(req.body.field_type, 20)
+        : existing.field_type
+    ) as AllowedCustomFieldType;
+    const isRequired =
+      req.body?.is_required !== undefined ? Boolean(req.body.is_required) : Boolean(existing.is_required);
+    const isActive =
+      req.body?.is_active !== undefined ? Boolean(req.body.is_active) : Boolean(existing.is_active);
+    const options =
+      fieldType === 'dropdown'
+        ? normalizeDropdownOptions(
+            req.body?.dropdown_options !== undefined
+              ? req.body.dropdown_options
+              : existing.dropdown_options
+          )
+        : [];
+
+    if (!label || label.length < 2) {
+      res.status(400).json({ error: 'Field name must be at least 2 characters.' });
+      return;
+    }
+    if (!ALLOWED_CUSTOM_FIELD_TYPES.includes(fieldType)) {
+      res.status(400).json({ error: 'Unsupported custom field type.' });
+      return;
+    }
+    if (fieldType === 'dropdown' && options.length === 0) {
+      res.status(400).json({ error: 'Add at least one option for a dropdown field.' });
+      return;
+    }
+
+    const dup = await query(
+      'SELECT id FROM custom_field_definitions WHERE LOWER(label) = LOWER($1) AND id <> $2',
+      [label, id]
+    );
+    if (dup.rows[0]) {
+      res.status(400).json({ error: `A custom field named "${label}" already exists.` });
+      return;
+    }
+
+    const updated = await query(
+      `
+        UPDATE custom_field_definitions
+        SET label = $1, placeholder = $2, field_type = $3, is_required = $4,
+            dropdown_options = $5::jsonb, is_active = $6, updated_at = NOW()
+        WHERE id = $7
+        RETURNING id, field_key, label, placeholder, field_type, is_required,
+                  dropdown_options, display_order, is_active, created_at, updated_at
+      `,
+      [label, placeholder, fieldType, isRequired, JSON.stringify(options), isActive, id]
+    );
+
+    res.json({
+      field: {
+        ...updated.rows[0],
+        dropdown_options: options,
+      },
+    });
+  })
+);
+
+app.delete(
+  '/api/settings/custom-fields/:id',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid custom field ID.' });
+      return;
+    }
+
+    // Historical task_custom_field_values keep field_label_snapshot and value_text
+    // because field_id uses ON DELETE SET NULL.
+    const result = await query('DELETE FROM custom_field_definitions WHERE id = $1', [id]);
+    if ((result.rowCount || 0) === 0) {
+      res.status(404).json({ error: 'Custom field not found.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  })
+);
+
+// ---------- Super Admin-Only Employee Creation & Management Endpoints ----------
+
+const EMPLOYEE_CREATION_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+app.post(
+  '/api/settings/employees/verify-secret',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    if (!checkRateLimit(`emp-secret:${req.user!.id}:${clientIp(req)}`, 10, 15 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many verification attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const expectedSecret = process.env.EMPLOYEE_CREATION_SECRET || '';
+    if (!expectedSecret) {
+      res.status(503).json({
+        error:
+          'EMPLOYEE_CREATION_SECRET is not configured on the server. Set it in Render Environment Variables (or your local .env file) to add employees.',
+      });
+      return;
+    }
+
+    const provided = typeof req.body?.secret_code === 'string' ? req.body.secret_code : '';
+    if (!provided) {
+      res.status(400).json({ error: 'Please enter the secret code.' });
+      return;
+    }
+
+    if (!verifyConstantTimeSecret(provided, expectedSecret)) {
+      res.status(403).json({ error: 'Incorrect secret code. Employee creation remains locked.' });
+      return;
+    }
+
+    const verificationToken = generateSessionToken();
+    const tokenHash = hashToken(verificationToken);
+    const expiresAt = new Date(Date.now() + EMPLOYEE_CREATION_TOKEN_TTL_MS).toISOString();
+
+    await query('DELETE FROM employee_creation_tokens WHERE user_id = $1 OR expires_at <= NOW()', [
+      req.user!.id,
+    ]);
+    await query(
+      `
+        INSERT INTO employee_creation_tokens (token_hash, user_id, expires_at, created_at)
+        VALUES ($1, $2, $3, NOW())
+      `,
+      [tokenHash, req.user!.id, expiresAt]
+    );
+
+    res.json({
+      verified: true,
+      verification_token: verificationToken,
+      expires_at: expiresAt,
+    });
+  })
+);
+
+app.post(
+  '/api/settings/employees',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const verificationToken =
+      typeof req.body?.verification_token === 'string' ? req.body.verification_token.trim() : '';
+    if (verificationToken.length < 32) {
+      res.status(403).json({ error: 'Verify the secret code before creating a new employee.' });
+      return;
+    }
+
+    const tokenHash = hashToken(verificationToken);
+    const tokenRes = await query<{ token_hash: string; expires_at: string }>(
+      `
+        SELECT token_hash, expires_at
+        FROM employee_creation_tokens
+        WHERE token_hash = $1 AND user_id = $2
+      `,
+      [tokenHash, req.user!.id]
+    );
+    const tokenRow = tokenRes.rows[0];
+    if (!tokenRow || new Date(tokenRow.expires_at).getTime() <= Date.now()) {
+      if (tokenRow) {
+        await query('DELETE FROM employee_creation_tokens WHERE token_hash = $1', [tokenHash]);
+      }
+      res.status(403).json({
+        error: 'Verification expired. Please re-enter the secret code to add an employee.',
+      });
+      return;
+    }
+
+    const name = normalizeText(req.body?.name, 80);
+    const email = normalizeEmail(req.body?.email);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const confirmPassword =
+      typeof req.body?.confirm_password === 'string' ? req.body.confirm_password : '';
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Employee name must be at least 2 characters.' });
+      return;
+    }
+    if (!email) {
+      res.status(400).json({ error: 'Please enter a valid employee email address.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: 'Password and confirm password do not match.' });
+      return;
+    }
+
+    const dup = await query('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
+    if (dup.rows[0]) {
+      res.status(400).json({ error: 'An account with this email address already exists.' });
+      return;
+    }
+
+    const inserted = await query(
+      `
+        INSERT INTO users (name, email, password_hash, role, is_active, created_at, updated_at)
+        VALUES ($1, $2, $3, 'employee', TRUE, NOW(), NOW())
+        RETURNING id, name, email, role, is_active, updated_at
+      `,
+      [name, email, hashPassword(password)]
+    );
+
+    res.status(201).json({
+      employee: inserted.rows[0],
+      message: `Employee account created for ${email}.`,
+    });
+  })
+);
+
+app.patch(
+  '/api/settings/employees/:id/status',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid employee ID.' });
+      return;
+    }
+
+    if (typeof req.body?.is_active !== 'boolean') {
+      res.status(400).json({ error: 'is_active must be a boolean.' });
+      return;
+    }
+
+    const isActive = req.body.is_active;
+    const updated = await query(
+      `
+        UPDATE users
+        SET is_active = $1, updated_at = NOW()
+        WHERE id = $2 AND role = 'employee'
+        RETURNING id, name, email, role, is_active, updated_at
+      `,
+      [isActive, id]
+    );
+
+    if (!updated.rows[0]) {
+      res.status(404).json({ error: 'Employee account not found.' });
+      return;
+    }
+
+    if (!isActive) {
+      await query('DELETE FROM sessions WHERE user_id = $1', [id]);
+    }
+
+    res.json({ employee: updated.rows[0] });
+  })
+);
+
+app.delete(
+  '/api/settings/employees/:id',
+  authMiddleware,
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid employee ID.' });
+      return;
+    }
+
+    // Strictly restrict deletion to employee accounts; Super Admin can never be deleted here.
+    const result = await query("DELETE FROM users WHERE id = $1 AND role = 'employee'", [id]);
+    if ((result.rowCount || 0) === 0) {
+      res.status(404).json({ error: 'Employee account not found.' });
+      return;
+    }
+
+    res.json({ ok: true });
   })
 );
 
