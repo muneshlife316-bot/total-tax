@@ -11,6 +11,8 @@ export type PaymentStatus = 'unpaid' | 'paid';
 
 export type AdminSection = 'all' | 'not_paid' | 'paid' | 'settings';
 
+export type CustomFieldType = 'text' | 'number' | 'email' | 'date' | 'dropdown';
+
 export interface PublicCompanySettings {
   company_name: string;
   company_phone: string;
@@ -33,7 +35,32 @@ export interface EmployeeOption {
   name: string;
   email: string;
   role: UserRole;
-  is_active?: number;
+  is_active?: boolean;
+  updated_at?: string;
+}
+
+export interface CustomFieldDefinition {
+  id: number;
+  field_key?: string;
+  label: string;
+  placeholder: string;
+  field_type: CustomFieldType;
+  is_required: boolean;
+  dropdown_options: string[];
+  display_order: number;
+  is_active?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TaskCustomFieldValue {
+  id: number;
+  task_id: number;
+  field_id: number | null;
+  field_label_snapshot: string;
+  field_type_snapshot: CustomFieldType;
+  value_text: string;
+  created_at?: string;
   updated_at?: string;
 }
 
@@ -44,6 +71,7 @@ export interface TaskItem {
   customer_email: string;
   customer_phone: string;
   whatsapp_number: string;
+  pan_last4?: string;
   business_name: string;
   service_type: string;
   message: string;
@@ -108,4 +136,12 @@ export const TASK_STATUS_OPTIONS: TaskStatus[] = [
   'In Progress',
   'Under Review',
   'Completed',
+];
+
+export const CUSTOM_FIELD_TYPE_OPTIONS: Array<{ value: CustomFieldType; label: string }> = [
+  { value: 'text', label: 'Text' },
+  { value: 'number', label: 'Number' },
+  { value: 'email', label: 'Email' },
+  { value: 'date', label: 'Date' },
+  { value: 'dropdown', label: 'Dropdown' },
 ];
