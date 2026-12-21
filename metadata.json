@@ -1,0 +1,6 @@
+{
+  "name": "Total Tax Hub",
+  "description": "Tax consultancy enquiry portal with WhatsApp document submission, payment tracking, and role-based admin settings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
