@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Lock, Shield } from 'lucide-react';
-import type { AuthUser, PublicCompanySettings } from '../types.ts';
+import type { AuthUser, PublicCompanySettings } from '../../types.ts';
 import { apiRequest, ApiError, setAuthToken } from '../lib/api.ts';
 
 interface AdminAuthProps {
