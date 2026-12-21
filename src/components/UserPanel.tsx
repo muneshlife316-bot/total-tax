@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, Mail, MessageSquare, Phone, ShieldCheck } from 'lucide-react';
-import type { EnquiryReceipt, PublicCompanySettings } from '../types.ts';
-import { SERVICE_OPTIONS } from '../types.ts';
+import type {
+  CustomFieldDefinition,
+  EnquiryReceipt,
+  PublicCompanySettings,
+} from '../../types.ts';
+import { SERVICE_OPTIONS } from '../../types.ts';
 import { apiRequest, ApiError } from '../lib/api.ts';
 import { isValidPhoneNumber } from '../lib/whatsapp.ts';
 
@@ -38,12 +42,54 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
   const [customerEmail, setCustomerEmail] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [panLast4, setPanLast4] = useState('');
   const [businessName, setBusinessName] = useState('');
   const [serviceType, setServiceType] = useState<string>(SERVICE_OPTIONS[0]);
   const [message, setMessage] = useState('');
+
+  // Dynamically loaded active custom fields from Super Admin Settings
+  const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
+  const [customValues, setCustomValues] = useState<Record<string, string>>({});
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ fields: CustomFieldDefinition[] }>('/api/public/custom-fields')
+      .then((res) => {
+        if (!active) return;
+        setCustomFields(Array.isArray(res.fields) ? res.fields : []);
+      })
+      .catch(() => {
+        if (active) setCustomFields([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function updateCustomValue(fieldId: number, value: string) {
+    const key = String(fieldId);
+    setCustomValues((prev) => ({ ...prev, [key]: value }));
+    setFieldErrors((prev) => {
+      if (!prev[`custom_${key}`]) return prev;
+      const next = { ...prev };
+      delete next[`custom_${key}`];
+      return next;
+    });
+  }
+
+  function handlePanChange(value: string) {
+    setPanLast4(value);
+    setFieldErrors((prev) => {
+      if (!prev.panLast4) return prev;
+      const next = { ...prev };
+      delete next.panLast4;
+      return next;
+    });
+  }
 
   function validateForm(): boolean {
     const nextErrors: Record<string, string> = {};
@@ -61,6 +107,33 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
     } else if (!isValidPhoneNumber(whatsappNumber)) {
       nextErrors.whatsappNumber = 'Enter a valid WhatsApp number (e.g., 9876543210 or +91 9876543210).';
     }
+    if (!panLast4) {
+      nextErrors.panLast4 = 'PAN Card Last 4 Digits is required.';
+    } else if (!/^\d{4}$/.test(panLast4)) {
+      nextErrors.panLast4 = 'Enter exactly 4 numeric digits only (no letters, spaces, or symbols).';
+    }
+
+    for (const field of customFields) {
+      const key = String(field.id);
+      const val = (customValues[key] || '').trim();
+      if (!val) {
+        if (field.is_required) {
+          nextErrors[`custom_${key}`] = `${field.label} is required.`;
+        }
+        continue;
+      }
+      if (field.field_type === 'number' && !/^-?\d+(\.\d+)?$/.test(val)) {
+        nextErrors[`custom_${key}`] = `Enter a valid number for ${field.label}.`;
+      } else if (
+        field.field_type === 'email' &&
+        !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(val)
+      ) {
+        nextErrors[`custom_${key}`] = `Enter a valid email address for ${field.label}.`;
+      } else if (field.field_type === 'dropdown' && !field.dropdown_options.includes(val)) {
+        nextErrors[`custom_${key}`] = `Please choose a valid option for ${field.label}.`;
+      }
+    }
+
     if (message.trim().length < 5) {
       nextErrors.message = 'Please share a brief note about your requirement.';
     }
@@ -82,9 +155,11 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
           customer_email: customerEmail.trim(),
           customer_phone: customerPhone.trim(),
           whatsapp_number: whatsappNumber.trim(),
+          pan_last4: panLast4,
           business_name: businessName.trim(),
           service_type: serviceType,
           message: message.trim(),
+          custom_fields: customValues,
         }),
       });
       onEnquirySubmitted(receipt);
@@ -149,7 +224,7 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
       {/* Main Content */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-10 lg:py-14">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
-          {/* Left Column: Consultancy overview & clear 3-step flow */}
+          {/* Left Column */}
           <div className="lg:col-span-5 space-y-8">
             <div className="space-y-4">
               <p className="text-xs font-medium text-teal-700 tracking-wide">
@@ -354,6 +429,34 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label
+                    htmlFor="pan_last4"
+                    className="block text-sm font-medium text-slate-800 mb-1.5"
+                  >
+                    PAN Card Last 4 Digits <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    id="pan_last4"
+                    name="pan_last4"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={4}
+                    autoComplete="off"
+                    required
+                    value={panLast4}
+                    onChange={(e) => handlePanChange(e.target.value)}
+                    placeholder="e.g., 1234"
+                    className="w-full h-11 px-3.5 text-sm font-mono tabular-nums tracking-widest text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-400 focus:border-teal-700"
+                  />
+                  <p className="mt-1 text-xs text-slate-500">
+                    Enter only the last 4 numeric digits (do not enter your full PAN).
+                  </p>
+                  {fieldErrors.panLast4 && (
+                    <p className="mt-1 text-xs text-red-700">{fieldErrors.panLast4}</p>
+                  )}
+                </div>
+
+                <div>
+                  <label
                     htmlFor="service_type"
                     className="block text-sm font-medium text-slate-800 mb-1.5"
                   >
@@ -373,25 +476,88 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
                     ))}
                   </select>
                 </div>
-
-                <div>
-                  <label
-                    htmlFor="business_name"
-                    className="block text-sm font-medium text-slate-800 mb-1.5"
-                  >
-                    Business Name <span className="text-xs font-normal text-slate-500">(optional)</span>
-                  </label>
-                  <input
-                    id="business_name"
-                    name="business_name"
-                    type="text"
-                    value={businessName}
-                    onChange={(e) => setBusinessName(e.target.value)}
-                    placeholder="Company or firm name"
-                    className="w-full h-11 px-3.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 focus:border-teal-700"
-                  />
-                </div>
               </div>
+
+              <div>
+                <label
+                  htmlFor="business_name"
+                  className="block text-sm font-medium text-slate-800 mb-1.5"
+                >
+                  Business Name <span className="text-xs font-normal text-slate-500">(optional)</span>
+                </label>
+                <input
+                  id="business_name"
+                  name="business_name"
+                  type="text"
+                  value={businessName}
+                  onChange={(e) => setBusinessName(e.target.value)}
+                  placeholder="Company or firm name"
+                  className="w-full h-11 px-3.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 focus:border-teal-700"
+                />
+              </div>
+
+              {/* Dynamic Custom Fields configured by Super Admin */}
+              {customFields.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {customFields.map((field) => {
+                    const key = String(field.id);
+                    const inputId = `custom_field_${field.id}`;
+                    const value = customValues[key] || '';
+                    const errorMsg = fieldErrors[`custom_${key}`];
+
+                    return (
+                      <div key={field.id}>
+                        <label
+                          htmlFor={inputId}
+                          className="block text-sm font-medium text-slate-800 mb-1.5"
+                        >
+                          {field.label}{' '}
+                          {field.is_required ? (
+                            <span className="text-red-600">*</span>
+                          ) : (
+                            <span className="text-xs font-normal text-slate-500">(optional)</span>
+                          )}
+                        </label>
+
+                        {field.field_type === 'dropdown' ? (
+                          <select
+                            id={inputId}
+                            required={field.is_required}
+                            value={value}
+                            onChange={(e) => updateCustomValue(field.id, e.target.value)}
+                            className="w-full h-11 px-3.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-teal-700"
+                          >
+                            <option value="">
+                              {field.placeholder || `Select ${field.label}`}
+                            </option>
+                            {field.dropdown_options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            id={inputId}
+                            type={field.field_type}
+                            required={field.is_required}
+                            value={value}
+                            onChange={(e) => updateCustomValue(field.id, e.target.value)}
+                            placeholder={field.placeholder || ''}
+                            step={field.field_type === 'number' ? 'any' : undefined}
+                            className={`w-full h-11 px-3.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 focus:border-teal-700 ${
+                              field.field_type === 'number' || field.field_type === 'date'
+                                ? 'font-mono tabular-nums'
+                                : ''
+                            }`}
+                          />
+                        )}
+                        {errorMsg && <p className="mt-1 text-xs text-red-700">{errorMsg}</p>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               <div>
                 <label
@@ -440,10 +606,7 @@ export function UserPanel({ settings, onEnquirySubmitted }: UserPanelProps) {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {CORE_SERVICES.map((svc) => (
-              <div
-                key={svc.index}
-                className="pt-4 border-t border-slate-200 space-y-2"
-              >
+              <div key={svc.index} className="pt-4 border-t border-slate-200 space-y-2">
                 <span className="font-mono text-xs text-slate-400 tabular-nums">{svc.index}</span>
                 <h3 className="text-sm font-semibold text-slate-900">{svc.title}</h3>
                 <p className="text-sm text-slate-600 leading-relaxed">{svc.description}</p>
