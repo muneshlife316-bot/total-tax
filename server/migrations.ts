@@ -141,6 +141,79 @@ const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: 'pan_last4_custom_fields_and_employee_creation_tokens',
+    up: async (client) => {
+      await client.query(`
+        ALTER TABLE users
+          ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+      `);
+
+      await client.query(`
+        ALTER TABLE tasks
+          ADD COLUMN IF NOT EXISTS pan_last4 TEXT NOT NULL DEFAULT '';
+      `);
+
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS custom_field_definitions (
+          id SERIAL PRIMARY KEY,
+          field_key TEXT NOT NULL UNIQUE,
+          label TEXT NOT NULL,
+          placeholder TEXT NOT NULL DEFAULT '',
+          field_type TEXT NOT NULL CHECK (field_type IN ('text', 'number', 'email', 'date', 'dropdown')),
+          is_required BOOLEAN NOT NULL DEFAULT FALSE,
+          dropdown_options JSONB NOT NULL DEFAULT '[]'::jsonb,
+          display_order INTEGER NOT NULL DEFAULT 0,
+          is_active BOOLEAN NOT NULL DEFAULT TRUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      await client.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_fields_label_lower
+          ON custom_field_definitions (LOWER(label));
+        CREATE INDEX IF NOT EXISTS idx_custom_fields_order
+          ON custom_field_definitions (display_order ASC, id ASC);
+      `);
+
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS task_custom_field_values (
+          id SERIAL PRIMARY KEY,
+          task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          field_id INTEGER REFERENCES custom_field_definitions(id) ON DELETE SET NULL,
+          field_label_snapshot TEXT NOT NULL,
+          field_type_snapshot TEXT NOT NULL,
+          value_text TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      await client.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_task_custom_values_task_field
+          ON task_custom_field_values (task_id, field_id)
+          WHERE field_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_task_custom_values_task_id
+          ON task_custom_field_values (task_id);
+      `);
+
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS employee_creation_tokens (
+          token_hash TEXT PRIMARY KEY,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      await client.query(`
+        CREATE INDEX IF NOT EXISTS idx_emp_creation_tokens_user
+          ON employee_creation_tokens (user_id);
+      `);
+    },
+  },
 ];
 
 async function seedInitialData(client: pg.PoolClient): Promise<void> {
@@ -203,8 +276,9 @@ async function seedInitialData(client: pg.PoolClient): Promise<void> {
     }
   }
 
-  // Clean up expired sessions on startup.
+  // Clean up expired sessions and verification tokens on startup.
   await client.query('DELETE FROM sessions WHERE expires_at <= NOW()');
+  await client.query('DELETE FROM employee_creation_tokens WHERE expires_at <= NOW()');
 }
 
 export async function runMigrationsAndSeed(): Promise<void> {
